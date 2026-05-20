@@ -1,0 +1,7 @@
+server
+client
+server_files/
+client_files/
+server_history.txt
+client_history.txt
+.DS_Store
