@@ -38,6 +38,11 @@ pacman -S --needed mingw-w64-x86_64-gcc
 build_windows.bat
 ```
 
+Самый простой запуск на Windows:
+
+- `run_server_windows.bat` - запустить сервер на порту 9000;
+- `run_client_windows.bat` - запустить клиент, он сам спросит IP сервера.
+
 После сборки появятся два исполняемых файла:
 
 - `server`
