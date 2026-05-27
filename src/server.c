@@ -282,7 +282,12 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    THREAD_CREATE(&console, console_thread, NULL);
+    if (!THREAD_CREATE(&console, console_thread, NULL)) {
+        fprintf(stderr, "Не удалось создать поток консоли\n");
+        socket_close(listen_fd);
+        net_stop();
+        return 1;
+    }
     printf("Сервер слушает порт %d\n", port);
 
     while (running) {

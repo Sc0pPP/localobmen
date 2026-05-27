@@ -4,7 +4,7 @@
 #include <windows.h>
 #define THREAD_RET DWORD WINAPI
 #define THREAD_ID HANDLE
-#define THREAD_CREATE(id, fn, arg) (*(id) = CreateThread(NULL, 0, fn, arg, 0, NULL), *(id) != NULL)
+#define THREAD_CREATE(id, fn, arg) ((*(id) = CreateThread(NULL, 0, fn, arg, 0, NULL)) != NULL)
 #define THREAD_JOIN(id) WaitForSingleObject(id, INFINITE)
 #define MUTEX_TYPE CRITICAL_SECTION
 #define MUTEX_INIT(m) InitializeCriticalSection(&(m))
@@ -204,7 +204,12 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    THREAD_CREATE(&receiver, receiver_thread, &server_fd);
+    if (!THREAD_CREATE(&receiver, receiver_thread, &server_fd)) {
+        fprintf(stderr, "Не удалось создать поток приема\n");
+        socket_close(server_fd);
+        net_stop();
+        return 1;
+    }
     print_help();
 
     while (running) {
