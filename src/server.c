@@ -42,6 +42,11 @@ typedef struct {
     char addr[64];
 } Client;
 
+typedef struct {
+    socket_t fd;
+    int id;
+} ClientArg;
+
 static Client clients[MAX_CLIENTS];
 static MUTEX_TYPE clients_mu;
 static volatile int running = 1;
@@ -123,6 +128,16 @@ static void handle_put(socket_t fd, const char *line)
     send_line(fd, "OK file saved");
 }
 
+static int save_in_server_repo(socket_t fd, const char *name, uint64_t size)
+{
+    char path[PATH_SIZE];
+
+    if (safe_join(path, sizeof(path), REPO_SERVER, name) < 0) {
+        return -1;
+    }
+    return copy_socket_to_file(fd, path, size);
+}
+
 static void send_file(socket_t fd, const char *name)
 {
     char path[PATH_SIZE];
@@ -140,9 +155,85 @@ static void send_file(socket_t fd, const char *name)
     copy_file_to_socket(fd, path, size);
 }
 
+static void send_users(socket_t fd)
+{
+    char text[LINE_SIZE];
+    char item[128];
+    int i;
+
+    snprintf(text, sizeof(text), "MSG users:");
+    MUTEX_LOCK(clients_mu);
+    for (i = 0; i < MAX_CLIENTS; i++) {
+        if (clients[i].active) {
+            snprintf(item, sizeof(item), " id=%d", clients[i].id);
+            if (strlen(text) + strlen(item) + 1 < sizeof(text)) {
+                strcat(text, item);
+            }
+        }
+    }
+    MUTEX_UNLOCK(clients_mu);
+    send_line(fd, text);
+}
+
+static void send_private_message(socket_t from_fd, int from_id, const char *line)
+{
+    int to_id;
+    char text[LINE_SIZE];
+    char msg[LINE_SIZE + 64];
+    Client *target;
+
+    if (sscanf(line, "TO %d %1023[^\n]", &to_id, text) != 2) {
+        send_line(from_fd, "ERR usage: to <id> <text>");
+        return;
+    }
+
+    snprintf(msg, sizeof(msg), "MSG private from %d: %s", from_id, text);
+
+    MUTEX_LOCK(clients_mu);
+    target = find_client(to_id);
+    if (target) {
+        send_line(target->fd, msg);
+        send_line(from_fd, "OK private message sent");
+    } else {
+        send_line(from_fd, "ERR user not found");
+    }
+    MUTEX_UNLOCK(clients_mu);
+}
+
+static void send_private_file(socket_t from_fd, int from_id, const char *line)
+{
+    int to_id;
+    char name[NAME_SIZE];
+    uint64_t size;
+    Client *target;
+    char note[LINE_SIZE];
+
+    if (sscanf(line, "PUTTO %d %255s", &to_id, name) != 2 || recv_u64(from_fd, &size) < 0) {
+        return;
+    }
+    if (save_in_server_repo(from_fd, name, size) < 0) {
+        send_line(from_fd, "ERR cannot save file");
+        return;
+    }
+
+    MUTEX_LOCK(clients_mu);
+    target = find_client(to_id);
+    if (target) {
+        snprintf(note, sizeof(note), "MSG private file from %d: %s", from_id, name);
+        send_line(target->fd, note);
+        send_file(target->fd, name);
+        send_line(from_fd, "OK private file sent");
+    } else {
+        send_line(from_fd, "ERR user not found");
+    }
+    MUTEX_UNLOCK(clients_mu);
+}
+
 static THREAD_RET client_thread(void *arg)
 {
-    socket_t fd = *(socket_t *)arg;
+    ClientArg client = *(ClientArg *)arg;
+    socket_t fd = client.fd;
+    int id = client.id;
     char line[LINE_SIZE];
     char msg[LINE_SIZE + 32];
 
@@ -150,11 +241,17 @@ static THREAD_RET client_thread(void *arg)
 
     while (running && recv_line(fd, line, sizeof(line)) == 0) {
         if (strncmp(line, "MSG ", 4) == 0) {
-            snprintf(msg, sizeof(msg), "MSG client: %s", line + 4);
+            snprintf(msg, sizeof(msg), "MSG client %d: %s", id, line + 4);
             puts(msg + 4);
             broadcast(msg);
+        } else if (strcmp(line, "USERS") == 0) {
+            send_users(fd);
+        } else if (strncmp(line, "TO ", 3) == 0) {
+            send_private_message(fd, id, line);
         } else if (strncmp(line, "PUT ", 4) == 0) {
             handle_put(fd, line);
+        } else if (strncmp(line, "PUTTO ", 6) == 0) {
+            send_private_file(fd, id, line);
         } else if (strncmp(line, "GET ", 4) == 0) {
             char name[NAME_SIZE];
             if (sscanf(line, "GET %255s", name) == 1) {
@@ -293,33 +390,35 @@ int main(int argc, char **argv)
     while (running) {
         struct sockaddr_in peer;
         socklen_t len = sizeof(peer);
-        socket_t *fd = malloc(sizeof(*fd));
+        ClientArg *client = malloc(sizeof(*client));
         char ip[64];
         THREAD_ID tid;
 
-        if (!fd) {
+        if (!client) {
             continue;
         }
 
-        *fd = accept(listen_fd, (struct sockaddr *)&peer, &len);
-        if (socket_is_bad(*fd)) {
-            free(fd);
+        client->fd = accept(listen_fd, (struct sockaddr *)&peer, &len);
+        if (socket_is_bad(client->fd)) {
+            free(client);
             continue;
         }
 
         snprintf(ip, sizeof(ip), "%s:%d", inet_ntoa(peer.sin_addr), ntohs(peer.sin_port));
-        if (add_client(*fd, ip) < 0) {
-            send_line(*fd, "ERR server is full");
-            socket_close(*fd);
-            free(fd);
+        client->id = add_client(client->fd, ip);
+        if (client->id < 0) {
+            send_line(client->fd, "ERR server is full");
+            socket_close(client->fd);
+            free(client);
             continue;
         }
 
-        if (THREAD_CREATE(&tid, client_thread, fd)) {
+        printf("Клиент подключен: id=%d address=%s\n", client->id, ip);
+        if (THREAD_CREATE(&tid, client_thread, client)) {
             THREAD_DETACH(tid);
         } else {
-            remove_client(*fd);
-            free(fd);
+            remove_client(client->fd);
+            free(client);
         }
     }
 

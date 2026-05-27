@@ -119,7 +119,10 @@ static void print_help(void)
 {
     puts("Команды клиента:");
     puts("  msg <текст>                       отправить сообщение");
+    puts("  users                             список пользователей");
+    puts("  to <id> <текст>                   отправить сообщение пользователю");
     puts("  put <локальный_файл> [имя]         отправить файл серверу");
+    puts("  putto <id> <файл> [имя]            отправить файл пользователю");
     puts("  get <файл_на_сервере> [имя]        скачать файл с сервера");
     puts("  help                               помощь");
     puts("  exit                               выход");
@@ -146,6 +149,35 @@ static void command_put(char *args)
     }
 
     snprintf(header, sizeof(header), "PUT %s", remote);
+    if (send_line(server_fd, header) < 0 ||
+        send_u64(server_fd, size) < 0 ||
+        copy_file_to_socket(server_fd, local, size) < 0) {
+        puts("Ошибка отправки файла.");
+    }
+}
+
+static void command_putto(char *args)
+{
+    int id;
+    char local[PATH_SIZE];
+    char remote[NAME_SIZE];
+    char header[LINE_SIZE];
+    uint64_t size;
+
+    remote[0] = '\0';
+    if (sscanf(args, "%d %511s %255s", &id, local, remote) < 2) {
+        puts("Использование: putto <id> <файл> [имя]");
+        return;
+    }
+    if (remote[0] == '\0') {
+        snprintf(remote, sizeof(remote), "%s", base_name(local));
+    }
+    if (file_size(local, &size) < 0) {
+        puts("Не удалось открыть файл.");
+        return;
+    }
+
+    snprintf(header, sizeof(header), "PUTTO %d %s", id, remote);
     if (send_line(server_fd, header) < 0 ||
         send_u64(server_fd, size) < 0 ||
         copy_file_to_socket(server_fd, local, size) < 0) {
@@ -224,8 +256,22 @@ int main(int argc, char **argv)
             char out[LINE_SIZE];
             snprintf(out, sizeof(out), "MSG %s", line + 4);
             send_line(server_fd, out);
+        } else if (strcmp(line, "users") == 0) {
+            send_line(server_fd, "USERS");
+        } else if (strncmp(line, "to ", 3) == 0) {
+            int id;
+            char text[LINE_SIZE];
+            char out[LINE_SIZE + 32];
+            if (sscanf(line + 3, "%d %1023[^\n]", &id, text) != 2) {
+                puts("Использование: to <id> <текст>");
+            } else {
+                snprintf(out, sizeof(out), "TO %d %s", id, text);
+                send_line(server_fd, out);
+            }
         } else if (strncmp(line, "put ", 4) == 0) {
             command_put(line + 4);
+        } else if (strncmp(line, "putto ", 6) == 0) {
+            command_putto(line + 6);
         } else if (strncmp(line, "get ", 4) == 0) {
             command_get(line + 4);
         } else if (strcmp(line, "help") == 0) {
