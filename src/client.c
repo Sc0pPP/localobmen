@@ -10,7 +10,6 @@
 #define MUTEX_INIT(m) InitializeCriticalSection(&(m))
 #define MUTEX_LOCK(m) EnterCriticalSection(&(m))
 #define MUTEX_UNLOCK(m) LeaveCriticalSection(&(m))
-#define STRTOK_R strtok_s
 #else
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -26,14 +25,11 @@
 #define MUTEX_INIT(m) ((void)0)
 #define MUTEX_LOCK(m) pthread_mutex_lock(&(m))
 #define MUTEX_UNLOCK(m) pthread_mutex_unlock(&(m))
-#define STRTOK_R strtok_r
 #endif
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#define CLIENT_HISTORY "client_history.txt"
 
 static volatile int running = 1;
 static socket_t server_fd;
@@ -44,9 +40,8 @@ static socket_t connect_to(const char *host, int port)
 {
     socket_t fd;
     struct sockaddr_in addr;
-    struct hostent *he;
+    struct hostent *he = gethostbyname(host);
 
-    he = gethostbyname(host);
     if (!he) {
         return (socket_t)-1;
     }
@@ -68,7 +63,7 @@ static socket_t connect_to(const char *host, int port)
     return fd;
 }
 
-static void handle_incoming_file(socket_t fd, const char *header)
+static void receive_file(socket_t fd, const char *header)
 {
     char name[NAME_SIZE];
     char save_name[NAME_SIZE];
@@ -91,11 +86,12 @@ static void handle_incoming_file(socket_t fd, const char *header)
 
     if (safe_join(path, sizeof(path), REPO_CLIENT, save_name) < 0 ||
         copy_socket_to_file(fd, path, size) < 0) {
-        puts("Ошибка получения файла.");
+        puts("Ошибка сохранения файла.");
         return;
     }
 
-    printf("Получен файл: %s (%llu байт)\n", path, (unsigned long long)size);
+    printf("\nПолучен файл: %s\n> ", path);
+    fflush(stdout);
 }
 
 static THREAD_RET receiver_thread(void *arg)
@@ -105,11 +101,10 @@ static THREAD_RET receiver_thread(void *arg)
 
     while (running && recv_line(fd, line, sizeof(line)) == 0) {
         if (strncmp(line, "FILE ", 5) == 0) {
-            handle_incoming_file(fd, line);
+            receive_file(fd, line);
         } else if (strncmp(line, "MSG ", 4) == 0) {
             printf("\n%s\n> ", line + 4);
             fflush(stdout);
-            append_history(CLIENT_HISTORY, line);
         } else {
             printf("\n%s\n> ", line);
             fflush(stdout);
@@ -123,15 +118,11 @@ static THREAD_RET receiver_thread(void *arg)
 static void print_help(void)
 {
     puts("Команды клиента:");
-    puts("  msg <текст>                         сообщение серверу");
-    puts("  put <локальный_файл> [имя]           отправить файл серверу");
-    puts("  get <имя_на_сервере> [имя]           получить файл");
-    puts("  process <файл> <макс_замен>          обработать текстовый файл");
-    puts("  spaces <файл>                        посчитать пробелы");
-    puts("  history                              показать историю");
-    puts("  multsend <host:port,...> <текст>     сообщение нескольким серверам");
-    puts("  help                                 помощь");
-    puts("  exit                                 выход");
+    puts("  msg <текст>                       отправить сообщение");
+    puts("  put <локальный_файл> [имя]         отправить файл серверу");
+    puts("  get <файл_на_сервере> [имя]        скачать файл с сервера");
+    puts("  help                               помощь");
+    puts("  exit                               выход");
 }
 
 static void command_put(char *args)
@@ -150,7 +141,7 @@ static void command_put(char *args)
         snprintf(remote, sizeof(remote), "%s", base_name(local));
     }
     if (file_size(local, &size) < 0) {
-        puts("Не удалось открыть локальный файл.");
+        puts("Не удалось открыть файл.");
         return;
     }
 
@@ -170,59 +161,16 @@ static void command_get(char *args)
 
     local[0] = '\0';
     if (sscanf(args, "%255s %255s", remote, local) < 1) {
-        puts("Использование: get <имя_на_сервере> [имя]");
+        puts("Использование: get <файл_на_сервере> [имя]");
         return;
     }
+
     MUTEX_LOCK(download_mu);
     snprintf(next_download_name, sizeof(next_download_name), "%s", local[0] ? local : remote);
     MUTEX_UNLOCK(download_mu);
 
     snprintf(header, sizeof(header), "GET %s", remote);
     send_line(server_fd, header);
-}
-
-static void command_multsend(char *args)
-{
-    char hosts[LINE_SIZE];
-    char text[LINE_SIZE];
-    char *token;
-    char *saveptr = NULL;
-
-    if (sscanf(args, "%1023s %1023[^\n]", hosts, text) != 2) {
-        puts("Использование: multsend <host:port,...> <текст>");
-        return;
-    }
-
-    token = STRTOK_R(hosts, ",", &saveptr);
-    while (token) {
-        char host[256];
-        char *colon = strchr(token, ':');
-        int port;
-        socket_t fd;
-
-        if (!colon) {
-            printf("%s: пропущено, нужен host:port\n", token);
-            token = STRTOK_R(NULL, ",", &saveptr);
-            continue;
-        }
-        *colon = '\0';
-        snprintf(host, sizeof(host), "%s", token);
-        port = atoi(colon + 1);
-        fd = connect_to(host, port);
-        if (socket_is_bad(fd)) {
-            printf("%s:%d: нет соединения\n", host, port);
-        } else {
-            char line[LINE_SIZE];
-            char answer[LINE_SIZE];
-            snprintf(line, sizeof(line), "MAIL %s", text);
-            send_line(fd, line);
-            if (recv_line(fd, answer, sizeof(answer)) == 0) {
-                printf("%s:%d: %s\n", host, port, answer);
-            }
-            socket_close(fd);
-        }
-        token = STRTOK_R(NULL, ",", &saveptr);
-    }
 }
 
 int main(int argc, char **argv)
@@ -246,8 +194,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "Ошибка инициализации сети\n");
         return 1;
     }
-    ensure_dir(REPO_CLIENT);
 
+    ensure_dir(REPO_CLIENT);
     port = atoi(argv[2]);
     server_fd = connect_to(argv[1], port);
     if (socket_is_bad(server_fd)) {
@@ -271,29 +219,10 @@ int main(int argc, char **argv)
             char out[LINE_SIZE];
             snprintf(out, sizeof(out), "MSG %s", line + 4);
             send_line(server_fd, out);
-            append_history(CLIENT_HISTORY, out);
         } else if (strncmp(line, "put ", 4) == 0) {
             command_put(line + 4);
         } else if (strncmp(line, "get ", 4) == 0) {
             command_get(line + 4);
-        } else if (strncmp(line, "process ", 8) == 0) {
-            char name[NAME_SIZE];
-            long limit;
-            char out[LINE_SIZE];
-            if (sscanf(line + 8, "%255s %ld", name, &limit) != 2) {
-                puts("Использование: process <файл> <макс_замен>");
-            } else {
-                snprintf(out, sizeof(out), "PROCESS %s %ld", name, limit);
-                send_line(server_fd, out);
-            }
-        } else if (strncmp(line, "spaces ", 7) == 0) {
-            char out[LINE_SIZE];
-            snprintf(out, sizeof(out), "SPACES %s", line + 7);
-            send_line(server_fd, out);
-        } else if (strcmp(line, "history") == 0) {
-            print_file(CLIENT_HISTORY);
-        } else if (strncmp(line, "multsend ", 9) == 0) {
-            command_multsend(line + 9);
         } else if (strcmp(line, "help") == 0) {
             print_help();
         } else if (strcmp(line, "exit") == 0) {
