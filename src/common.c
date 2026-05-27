@@ -1,19 +1,72 @@
 #include "common.h"
 
+#ifdef _WIN32
+#include <direct.h>
+#include <io.h>
+#include <winsock2.h>
+#define open _open
+#define read _read
+#define write _write
+#define close _close
+#define O_RDONLY _O_RDONLY
+#define O_WRONLY _O_WRONLY
+#define O_CREAT _O_CREAT
+#define O_TRUNC _O_TRUNC
+#define S_ISREG(m) (((m) & _S_IFREG) == _S_IFREG)
+typedef int ssize_t;
+#else
 #include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
-int send_all(int fd, const void *buf, size_t len)
+int net_start(void)
+{
+#ifdef _WIN32
+    WSADATA data;
+    return WSAStartup(MAKEWORD(2, 2), &data);
+#else
+    return 0;
+#endif
+}
+
+void net_stop(void)
+{
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
+void socket_close(socket_t fd)
+{
+#ifdef _WIN32
+    closesocket(fd);
+#else
+    close(fd);
+#endif
+}
+
+int socket_is_bad(socket_t fd)
+{
+#ifdef _WIN32
+    return fd == INVALID_SOCKET;
+#else
+    return fd < 0;
+#endif
+}
+
+int send_all(socket_t fd, const void *buf, size_t len)
 {
     const char *p = (const char *)buf;
     while (len > 0) {
-        ssize_t n = send(fd, p, len, 0);
+        int part = len > 4096 ? 4096 : (int)len;
+        ssize_t n = send(fd, p, part, 0);
         if (n <= 0) {
             return -1;
         }
@@ -23,11 +76,12 @@ int send_all(int fd, const void *buf, size_t len)
     return 0;
 }
 
-int recv_all(int fd, void *buf, size_t len)
+int recv_all(socket_t fd, void *buf, size_t len)
 {
     char *p = (char *)buf;
     while (len > 0) {
-        ssize_t n = recv(fd, p, len, 0);
+        int part = len > 4096 ? 4096 : (int)len;
+        ssize_t n = recv(fd, p, part, 0);
         if (n <= 0) {
             return -1;
         }
@@ -37,7 +91,7 @@ int recv_all(int fd, void *buf, size_t len)
     return 0;
 }
 
-int send_line(int fd, const char *line)
+int send_line(socket_t fd, const char *line)
 {
     if (send_all(fd, line, strlen(line)) < 0) {
         return -1;
@@ -45,7 +99,7 @@ int send_line(int fd, const char *line)
     return send_all(fd, "\n", 1);
 }
 
-int recv_line(int fd, char *buf, size_t size)
+int recv_line(socket_t fd, char *buf, size_t size)
 {
     size_t used = 0;
     char ch;
@@ -84,13 +138,13 @@ static uint64_t net_to_host64(uint64_t value)
     return (low << 32) | high;
 }
 
-int send_u64(int fd, uint64_t value)
+int send_u64(socket_t fd, uint64_t value)
 {
     uint64_t net = host_to_net64(value);
     return send_all(fd, &net, sizeof(net));
 }
 
-int recv_u64(int fd, uint64_t *value)
+int recv_u64(socket_t fd, uint64_t *value)
 {
     uint64_t net;
     if (recv_all(fd, &net, sizeof(net)) < 0) {
@@ -102,13 +156,17 @@ int recv_u64(int fd, uint64_t *value)
 
 int ensure_dir(const char *path)
 {
+#ifdef _WIN32
+    if (_mkdir(path) == 0 || errno == EEXIST) {
+#else
     if (mkdir(path, 0755) == 0 || errno == EEXIST) {
+#endif
         return 0;
     }
     return -1;
 }
 
-int copy_file_to_socket(int fd, const char *path, uint64_t size)
+int copy_file_to_socket(socket_t fd, const char *path, uint64_t size)
 {
     int in = open(path, O_RDONLY);
     char buf[4096];
@@ -132,7 +190,7 @@ int copy_file_to_socket(int fd, const char *path, uint64_t size)
     return 0;
 }
 
-int copy_socket_to_file(int fd, const char *path, uint64_t size)
+int copy_socket_to_file(socket_t fd, const char *path, uint64_t size)
 {
     int out = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     char buf[4096];
@@ -144,7 +202,8 @@ int copy_socket_to_file(int fd, const char *path, uint64_t size)
 
     while (left > 0) {
         size_t need = left < sizeof(buf) ? (size_t)left : sizeof(buf);
-        ssize_t n = recv(fd, buf, need, 0);
+        int part = need > 4096 ? 4096 : (int)need;
+        ssize_t n = recv(fd, buf, part, 0);
         if (n <= 0 || write(out, buf, (size_t)n) != n) {
             close(out);
             return -1;

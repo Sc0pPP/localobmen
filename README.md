@@ -16,14 +16,37 @@
 
 ## Сборка
 
+macOS/Linux:
+
 ```sh
 make
+```
+
+Windows:
+
+1. Установите MSYS2: https://www.msys2.org/
+2. Откройте терминал **MSYS2 MinGW x64**.
+3. Установите компилятор:
+
+```sh
+pacman -S --needed mingw-w64-x86_64-gcc
+```
+
+4. Перейдите в папку проекта и запустите:
+
+```bat
+build_windows.bat
 ```
 
 После сборки появятся два исполняемых файла:
 
 - `server`
 - `client`
+
+На Windows появятся:
+
+- `server.exe`
+- `client.exe`
 
 ## Запуск
 
@@ -33,10 +56,22 @@ make
 ./server 9000
 ```
 
+Windows:
+
+```bat
+server.exe 9000
+```
+
 Клиент:
 
 ```sh
 ./client 127.0.0.1 9000
+```
+
+Windows:
+
+```bat
+client.exe 127.0.0.1 9000
 ```
 
 Для работы через локальную сеть вместо `127.0.0.1` укажите IP-адрес компьютера с сервером.

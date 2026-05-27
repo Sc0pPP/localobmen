@@ -1,31 +1,54 @@
 #include "common.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#define THREAD_RET DWORD WINAPI
+#define THREAD_ID HANDLE
+#define THREAD_CREATE(id, fn, arg) (*(id) = CreateThread(NULL, 0, fn, arg, 0, NULL), *(id) != NULL)
+#define THREAD_DETACH(id) CloseHandle(id)
+#define THREAD_JOIN(id) WaitForSingleObject(id, INFINITE)
+#define MUTEX_TYPE CRITICAL_SECTION
+#define MUTEX_INIT(m) InitializeCriticalSection(&(m))
+#define MUTEX_LOCK(m) EnterCriticalSection(&(m))
+#define MUTEX_UNLOCK(m) LeaveCriticalSection(&(m))
+#else
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#define THREAD_RET void *
+#define THREAD_ID pthread_t
+#define THREAD_CREATE(id, fn, arg) (pthread_create(id, NULL, fn, arg) == 0)
+#define THREAD_DETACH(id) pthread_detach(id)
+#define THREAD_JOIN(id) pthread_join(id, NULL)
+#define MUTEX_TYPE pthread_mutex_t
+#define MUTEX_INIT(m) ((void)0)
+#define MUTEX_LOCK(m) pthread_mutex_lock(&(m))
+#define MUTEX_UNLOCK(m) pthread_mutex_unlock(&(m))
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #define MAX_CLIENTS 32
 #define SERVER_HISTORY "server_history.txt"
 
 typedef struct {
-    int fd;
+    socket_t fd;
     int id;
     int active;
     char addr[64];
 } Client;
 
 static Client clients[MAX_CLIENTS];
-static pthread_mutex_t clients_mu = PTHREAD_MUTEX_INITIALIZER;
-static volatile sig_atomic_t running = 1;
-static int listen_fd = -1;
+static MUTEX_TYPE clients_mu;
+static volatile int running = 1;
+static socket_t listen_fd;
 static int next_id = 1;
 
 static Client *find_client(int id)
@@ -42,44 +65,44 @@ static Client *find_client(int id)
 static void broadcast(const char *text)
 {
     int i;
-    pthread_mutex_lock(&clients_mu);
+    MUTEX_LOCK(clients_mu);
     for (i = 0; i < MAX_CLIENTS; i++) {
         if (clients[i].active) {
             send_line(clients[i].fd, text);
         }
     }
-    pthread_mutex_unlock(&clients_mu);
+    MUTEX_UNLOCK(clients_mu);
 }
 
-static void remove_client(int fd)
+static void remove_client(socket_t fd)
 {
     int i;
-    pthread_mutex_lock(&clients_mu);
+    MUTEX_LOCK(clients_mu);
     for (i = 0; i < MAX_CLIENTS; i++) {
         if (clients[i].active && clients[i].fd == fd) {
             clients[i].active = 0;
-            close(clients[i].fd);
+            socket_close(clients[i].fd);
             break;
         }
     }
-    pthread_mutex_unlock(&clients_mu);
+    MUTEX_UNLOCK(clients_mu);
 }
 
-static int add_client(int fd, const char *addr)
+static int add_client(socket_t fd, const char *addr)
 {
     int i;
-    pthread_mutex_lock(&clients_mu);
+    MUTEX_LOCK(clients_mu);
     for (i = 0; i < MAX_CLIENTS; i++) {
         if (!clients[i].active) {
             clients[i].fd = fd;
             clients[i].id = next_id++;
             clients[i].active = 1;
             snprintf(clients[i].addr, sizeof(clients[i].addr), "%s", addr);
-            pthread_mutex_unlock(&clients_mu);
+            MUTEX_UNLOCK(clients_mu);
             return clients[i].id;
         }
     }
-    pthread_mutex_unlock(&clients_mu);
+    MUTEX_UNLOCK(clients_mu);
     return -1;
 }
 
@@ -159,7 +182,7 @@ static int process_text_file(const char *name, long limit, long *spaces, long *r
     return 0;
 }
 
-static void handle_put(int fd, char *line)
+static void handle_put(socket_t fd, char *line)
 {
     char name[NAME_SIZE];
     char path[PATH_SIZE];
@@ -179,7 +202,7 @@ static void handle_put(int fd, char *line)
     send_line(fd, "OK file saved");
 }
 
-static void handle_get(int fd, char *line)
+static void handle_get(socket_t fd, char *line)
 {
     char name[NAME_SIZE];
     char path[PATH_SIZE];
@@ -199,7 +222,7 @@ static void handle_get(int fd, char *line)
     copy_file_to_socket(fd, path, size);
 }
 
-static void handle_send_file_to_client(int fd, const char *name)
+static void handle_send_file_to_client(socket_t fd, const char *name)
 {
     char path[PATH_SIZE];
     uint64_t size;
@@ -215,9 +238,9 @@ static void handle_send_file_to_client(int fd, const char *name)
     copy_file_to_socket(fd, path, size);
 }
 
-static void *client_thread(void *arg)
+static THREAD_RET client_thread(void *arg)
 {
-    int fd = *(int *)arg;
+    socket_t fd = *(socket_t *)arg;
     free(arg);
 
     char line[LINE_SIZE];
@@ -276,7 +299,7 @@ static void *client_thread(void *arg)
     }
 
     remove_client(fd);
-    return NULL;
+    return 0;
 }
 
 static void print_help(void)
@@ -290,7 +313,7 @@ static void print_help(void)
     puts("  quit              выход");
 }
 
-static void *console_thread(void *arg)
+static THREAD_RET console_thread(void *arg)
 {
     (void)arg;
     char line[LINE_SIZE];
@@ -311,58 +334,68 @@ static void *console_thread(void *arg)
                 puts("Использование: send <id> <файл>");
                 continue;
             }
-            pthread_mutex_lock(&clients_mu);
+            MUTEX_LOCK(clients_mu);
             client = find_client(id);
             if (client) {
                 handle_send_file_to_client(client->fd, name);
             } else {
                 puts("Клиент не найден.");
             }
-            pthread_mutex_unlock(&clients_mu);
+            MUTEX_UNLOCK(clients_mu);
         } else if (strcmp(line, "clients") == 0) {
             int i;
-            pthread_mutex_lock(&clients_mu);
+            MUTEX_LOCK(clients_mu);
             for (i = 0; i < MAX_CLIENTS; i++) {
                 if (clients[i].active) {
                     printf("id=%d address=%s\n", clients[i].id, clients[i].addr);
                 }
             }
-            pthread_mutex_unlock(&clients_mu);
+            MUTEX_UNLOCK(clients_mu);
         } else if (strcmp(line, "history") == 0) {
             print_file(SERVER_HISTORY);
         } else if (strcmp(line, "help") == 0) {
             print_help();
         } else if (strcmp(line, "quit") == 0) {
             running = 0;
-            if (listen_fd >= 0) {
-                close(listen_fd);
+            if (!socket_is_bad(listen_fd)) {
+                socket_close(listen_fd);
             }
             break;
         } else if (line[0] != '\0') {
             puts("Неизвестная команда. help - список команд.");
         }
     }
-    return NULL;
+    return 0;
 }
 
 int main(int argc, char **argv)
 {
     int port;
     struct sockaddr_in addr;
-    pthread_t console;
+    THREAD_ID console;
+
+    listen_fd = (socket_t)-1;
+    MUTEX_INIT(clients_mu);
 
     if (argc != 2) {
         fprintf(stderr, "Использование: %s <port>\n", argv[0]);
         return 1;
     }
 
+#ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
+#endif
+    if (net_start() != 0) {
+        fprintf(stderr, "Ошибка инициализации сети\n");
+        return 1;
+    }
     port = atoi(argv[1]);
     ensure_dir(REPO_SERVER);
 
     listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (listen_fd < 0) {
+    if (socket_is_bad(listen_fd)) {
         perror("socket");
+        net_stop();
         return 1;
     }
 
@@ -377,25 +410,26 @@ int main(int argc, char **argv)
     if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
         listen(listen_fd, 16) < 0) {
         perror("bind/listen");
-        close(listen_fd);
+        socket_close(listen_fd);
+        net_stop();
         return 1;
     }
 
-    pthread_create(&console, NULL, console_thread, NULL);
+    THREAD_CREATE(&console, console_thread, NULL);
     printf("Сервер слушает порт %d\n", port);
 
     while (running) {
         struct sockaddr_in peer;
         socklen_t len = sizeof(peer);
-        int *fd = malloc(sizeof(*fd));
+        socket_t *fd = malloc(sizeof(*fd));
         char ip[64];
-        pthread_t tid;
+        THREAD_ID tid;
 
         if (!fd) {
             continue;
         }
         *fd = accept(listen_fd, (struct sockaddr *)&peer, &len);
-        if (*fd < 0) {
+        if (socket_is_bad(*fd)) {
             free(fd);
             if (running) {
                 perror("accept");
@@ -406,15 +440,20 @@ int main(int argc, char **argv)
         snprintf(ip, sizeof(ip), "%s:%d", inet_ntoa(peer.sin_addr), ntohs(peer.sin_port));
         if (add_client(*fd, ip) < 0) {
             send_line(*fd, "ERR server is full");
-            close(*fd);
+            socket_close(*fd);
             free(fd);
             continue;
         }
 
-        pthread_create(&tid, NULL, client_thread, fd);
-        pthread_detach(tid);
+        if (THREAD_CREATE(&tid, client_thread, fd)) {
+            THREAD_DETACH(tid);
+        } else {
+            remove_client(*fd);
+            free(fd);
+        }
     }
 
-    pthread_join(console, NULL);
+    THREAD_JOIN(console);
+    net_stop();
     return 0;
 }

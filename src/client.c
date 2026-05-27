@@ -1,36 +1,59 @@
 #include "common.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#define THREAD_RET DWORD WINAPI
+#define THREAD_ID HANDLE
+#define THREAD_CREATE(id, fn, arg) (*(id) = CreateThread(NULL, 0, fn, arg, 0, NULL), *(id) != NULL)
+#define THREAD_JOIN(id) WaitForSingleObject(id, INFINITE)
+#define MUTEX_TYPE CRITICAL_SECTION
+#define MUTEX_INIT(m) InitializeCriticalSection(&(m))
+#define MUTEX_LOCK(m) EnterCriticalSection(&(m))
+#define MUTEX_UNLOCK(m) LeaveCriticalSection(&(m))
+#define STRTOK_R strtok_s
+#else
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#define THREAD_RET void *
+#define THREAD_ID pthread_t
+#define THREAD_CREATE(id, fn, arg) (pthread_create(id, NULL, fn, arg) == 0)
+#define THREAD_JOIN(id) pthread_join(id, NULL)
+#define MUTEX_TYPE pthread_mutex_t
+#define MUTEX_INIT(m) ((void)0)
+#define MUTEX_LOCK(m) pthread_mutex_lock(&(m))
+#define MUTEX_UNLOCK(m) pthread_mutex_unlock(&(m))
+#define STRTOK_R strtok_r
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #define CLIENT_HISTORY "client_history.txt"
 
 static volatile int running = 1;
-static int server_fd = -1;
-static pthread_mutex_t download_mu = PTHREAD_MUTEX_INITIALIZER;
+static socket_t server_fd;
+static MUTEX_TYPE download_mu;
 static char next_download_name[NAME_SIZE];
 
-static int connect_to(const char *host, int port)
+static socket_t connect_to(const char *host, int port)
 {
-    int fd;
+    socket_t fd;
     struct sockaddr_in addr;
     struct hostent *he;
 
     he = gethostbyname(host);
     if (!he) {
-        return -1;
+        return (socket_t)-1;
     }
 
     fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        return -1;
+    if (socket_is_bad(fd)) {
+        return (socket_t)-1;
     }
 
     memset(&addr, 0, sizeof(addr));
@@ -39,13 +62,13 @@ static int connect_to(const char *host, int port)
     memcpy(&addr.sin_addr, he->h_addr_list[0], (size_t)he->h_length);
 
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        close(fd);
-        return -1;
+        socket_close(fd);
+        return (socket_t)-1;
     }
     return fd;
 }
 
-static void handle_incoming_file(int fd, const char *header)
+static void handle_incoming_file(socket_t fd, const char *header)
 {
     char name[NAME_SIZE];
     char save_name[NAME_SIZE];
@@ -57,14 +80,14 @@ static void handle_incoming_file(int fd, const char *header)
         return;
     }
 
-    pthread_mutex_lock(&download_mu);
+    MUTEX_LOCK(download_mu);
     if (next_download_name[0] != '\0') {
         snprintf(save_name, sizeof(save_name), "%s", next_download_name);
         next_download_name[0] = '\0';
     } else {
         snprintf(save_name, sizeof(save_name), "%s", name);
     }
-    pthread_mutex_unlock(&download_mu);
+    MUTEX_UNLOCK(download_mu);
 
     if (safe_join(path, sizeof(path), REPO_CLIENT, save_name) < 0 ||
         copy_socket_to_file(fd, path, size) < 0) {
@@ -75,9 +98,9 @@ static void handle_incoming_file(int fd, const char *header)
     printf("Получен файл: %s (%llu байт)\n", path, (unsigned long long)size);
 }
 
-static void *receiver_thread(void *arg)
+static THREAD_RET receiver_thread(void *arg)
 {
-    int fd = *(int *)arg;
+    socket_t fd = *(socket_t *)arg;
     char line[LINE_SIZE];
 
     while (running && recv_line(fd, line, sizeof(line)) == 0) {
@@ -94,7 +117,7 @@ static void *receiver_thread(void *arg)
     }
 
     running = 0;
-    return NULL;
+    return 0;
 }
 
 static void print_help(void)
@@ -150,9 +173,9 @@ static void command_get(char *args)
         puts("Использование: get <имя_на_сервере> [имя]");
         return;
     }
-    pthread_mutex_lock(&download_mu);
+    MUTEX_LOCK(download_mu);
     snprintf(next_download_name, sizeof(next_download_name), "%s", local[0] ? local : remote);
-    pthread_mutex_unlock(&download_mu);
+    MUTEX_UNLOCK(download_mu);
 
     snprintf(header, sizeof(header), "GET %s", remote);
     send_line(server_fd, header);
@@ -170,23 +193,23 @@ static void command_multsend(char *args)
         return;
     }
 
-    token = strtok_r(hosts, ",", &saveptr);
+    token = STRTOK_R(hosts, ",", &saveptr);
     while (token) {
         char host[256];
         char *colon = strchr(token, ':');
         int port;
-        int fd;
+        socket_t fd;
 
         if (!colon) {
             printf("%s: пропущено, нужен host:port\n", token);
-            token = strtok_r(NULL, ",", &saveptr);
+            token = STRTOK_R(NULL, ",", &saveptr);
             continue;
         }
         *colon = '\0';
         snprintf(host, sizeof(host), "%s", token);
         port = atoi(colon + 1);
         fd = connect_to(host, port);
-        if (fd < 0) {
+        if (socket_is_bad(fd)) {
             printf("%s:%d: нет соединения\n", host, port);
         } else {
             char line[LINE_SIZE];
@@ -196,34 +219,44 @@ static void command_multsend(char *args)
             if (recv_line(fd, answer, sizeof(answer)) == 0) {
                 printf("%s:%d: %s\n", host, port, answer);
             }
-            close(fd);
+            socket_close(fd);
         }
-        token = strtok_r(NULL, ",", &saveptr);
+        token = STRTOK_R(NULL, ",", &saveptr);
     }
 }
 
 int main(int argc, char **argv)
 {
     char line[LINE_SIZE];
-    pthread_t receiver;
+    THREAD_ID receiver;
     int port;
+
+    server_fd = (socket_t)-1;
+    MUTEX_INIT(download_mu);
 
     if (argc != 3) {
         fprintf(stderr, "Использование: %s <host> <port>\n", argv[0]);
         return 1;
     }
 
+#ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
+#endif
+    if (net_start() != 0) {
+        fprintf(stderr, "Ошибка инициализации сети\n");
+        return 1;
+    }
     ensure_dir(REPO_CLIENT);
 
     port = atoi(argv[2]);
     server_fd = connect_to(argv[1], port);
-    if (server_fd < 0) {
+    if (socket_is_bad(server_fd)) {
         perror("connect");
+        net_stop();
         return 1;
     }
 
-    pthread_create(&receiver, NULL, receiver_thread, &server_fd);
+    THREAD_CREATE(&receiver, receiver_thread, &server_fd);
     print_help();
 
     while (running) {
@@ -272,7 +305,8 @@ int main(int argc, char **argv)
         }
     }
 
-    close(server_fd);
-    pthread_join(receiver, NULL);
+    socket_close(server_fd);
+    THREAD_JOIN(receiver);
+    net_stop();
     return 0;
 }

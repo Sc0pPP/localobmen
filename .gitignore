@@ -1,5 +1,7 @@
 server
 client
+server.exe
+client.exe
 server_files/
 client_files/
 server_history.txt
