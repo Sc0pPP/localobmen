@@ -35,8 +35,10 @@ pacman -S --needed mingw-w64-x86_64-gcc
 4. Перейдите в папку проекта и запустите:
 
 ```bat
-build_windows.bat
+make
 ```
+
+На Windows команда `make` запускает файл `make.bat`.
 
 Самый простой запуск на Windows:
 
