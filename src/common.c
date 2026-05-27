@@ -13,7 +13,6 @@
 #define O_CREAT _O_CREAT
 #define O_TRUNC _O_TRUNC
 #define S_ISREG(m) (((m) & _S_IFREG) == _S_IFREG)
-typedef int ssize_t;
 #else
 #include <arpa/inet.h>
 #include <sys/socket.h>

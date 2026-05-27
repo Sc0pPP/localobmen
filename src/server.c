@@ -4,7 +4,7 @@
 #include <windows.h>
 #define THREAD_RET DWORD WINAPI
 #define THREAD_ID HANDLE
-#define THREAD_CREATE(id, fn, arg) (*(id) = CreateThread(NULL, 0, fn, arg, 0, NULL), *(id) != NULL)
+#define THREAD_CREATE(id, fn, arg) ((*(id) = CreateThread(NULL, 0, fn, arg, 0, NULL)) != NULL)
 #define THREAD_DETACH(id) CloseHandle(id)
 #define THREAD_JOIN(id) WaitForSingleObject(id, INFINITE)
 #define MUTEX_TYPE CRITICAL_SECTION
@@ -144,7 +144,7 @@ static THREAD_RET client_thread(void *arg)
 {
     socket_t fd = *(socket_t *)arg;
     char line[LINE_SIZE];
-    char msg[LINE_SIZE];
+    char msg[LINE_SIZE + 32];
 
     free(arg);
 
@@ -192,7 +192,7 @@ static THREAD_RET console_thread(void *arg)
         trim_newline(line);
 
         if (strncmp(line, "say ", 4) == 0) {
-            char msg[LINE_SIZE];
+            char msg[LINE_SIZE + 32];
             snprintf(msg, sizeof(msg), "MSG server: %s", line + 4);
             broadcast(msg);
         } else if (strncmp(line, "send ", 5) == 0) {
